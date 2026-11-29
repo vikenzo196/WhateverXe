@@ -8098,6 +8098,24 @@ static int statusHandler(struct sysctl_oid *oidp,void *,int,struct sysctl_req *r
 SYSCTL_NODE(_debug, OID_AUTO, wexpsr, CTLFLAG_RW, 0, "WhateverXe eDP PSR1 experiment");
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, enable, CTLTYPE_INT|CTLFLAG_RW, nullptr, 0, enableHandler, "I", "seconds (-1 on, 0 off)");
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, status, CTLTYPE_STRING|CTLFLAG_RD, nullptr, 0, statusHandler, "A", "PSR registers");
+// PollForFrameChange under PSR (see XE::wrapDisplay13PollFrame): [0] route installed [1] calls [2] calls made
+// coarse [3] last count [4] last delay (us) [5] last PSR state.
+static uint64_t pollStat[6] {};
+// The eDP is in (or entering/leaving) self refresh: EDP_PSR_STATUS state (bits 31:29) is not IDLE. Only while PSR was
+// switched on here. Plain register read, no lock: called from the framebuffer's flip path.
+static bool inSelfRefresh() {
+    if(!map || !__atomic_load_n(&requested,__ATOMIC_RELAXED))return false;
+    const uint32_t st=rd(Status);
+    pollStat[5]=st>>29;
+    return ((st>>29)&7)!=0;
+}
+static char pollText[160];
+static int pollHandler(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req) {
+    snprintf(pollText,sizeof(pollText),"route=%llu calls=%llu coarse=%llu last_count=%llu last_delay_us=%llu psr_state=%llu",
+        pollStat[0],pollStat[1],pollStat[2],pollStat[3],pollStat[4],pollStat[5]);
+    return sysctl_handle_string(oidp,pollText,sizeof(pollText),req);
+}
+SYSCTL_PROC(_debug_wexpsr, OID_AUTO, pollstat, CTLTYPE_STRING|CTLFLAG_RD, nullptr, 0, pollHandler, "A", "PollForFrameChange under PSR");
 // Read-only package power diagnostics: MSR_PKG_CST_CONFIG_CONTROL (0xE2, package
 // C-state limit in bits 3:0), MSR_POWER_CTL (0x1FC), DC_STATE_EN (0x45504),
 // DMC program/SSP/HTP words (0x80000, 0x8F074, 0x8F004: zero = no DMC loaded),
@@ -9493,6 +9511,7 @@ static void install(IOMemoryMap *m) {
     sysctl_register_oid(&sysctl__debug_wexpsr);
     sysctl_register_oid(&sysctl__debug_wexpsr_enable);
     sysctl_register_oid(&sysctl__debug_wexpsr_status);
+    sysctl_register_oid(&sysctl__debug_wexpsr_pollstat);
     sysctl_register_oid(&sysctl__debug_wexpsr_pm);
     sysctl_register_oid(&sysctl__debug_wexpsr_pmc);
     sysctl_register_oid(&sysctl__debug_wexpsr_dmc);
@@ -10647,6 +10666,24 @@ uint64_t XE::wrapDisplay13FlipVBL(void *controller,uint32_t pipe) {
  }
  return r;
 }
+// PSR1 and the flip path: PerformFlipTransaction -> hwWaitForVBlank -> PollForFrameChange(fb, count, startFrame,
+// delay us) reads PIPE_FRMCOUNT up to count times with IODelay(delay) in between. While the eDP is in self refresh the
+// frame counter stands still until the flip has made the hardware leave it (link retraining, a few ms), so the poll
+// runs to its end on every screen update after an idle moment; delays this long block on a timer each time (~450
+// extra timer interrupts per second with a 1 Hz update, ~3000 with a busy terminal). While PSR is not IDLE the same
+// total time is polled in 1 ms steps; otherwise the call is unchanged.
+void XE::wrapDisplay13PollFrame(void *controller,void *fb,int count,uint32_t startFrame,uint32_t delayUs) {
+ using namespace WEXPSR;
+ __atomic_fetch_add(&pollStat[1],1,__ATOMIC_RELAXED);
+ pollStat[3]=(uint64_t)(uint32_t)count;pollStat[4]=delayUs;
+ if(count>1 && delayUs && delayUs<1000 && inSelfRefresh()) {
+  const uint64_t total=(uint64_t)count*delayUs;
+  uint64_t c=(total+999)/1000;
+  if(c<2)c=2;
+  if(c<(uint64_t)count){count=(int)c;delayUs=1000;__atomic_fetch_add(&pollStat[2],1,__ATOMIC_RELAXED);}
+ }
+ FunctionCast(wrapDisplay13PollFrame,callbackXE->orgDisplay13PollFrame)(controller,fb,count,startFrame,delayUs);
+}
 bool XE::processDisplay13FlipTrace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!display13FramebufferRequested || size<0x2B620)return false;
  const char *symbol="__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams";
@@ -10684,6 +10721,14 @@ bool XE::processDisplay13FlipTrace(KernelPatcher &patcher,size_t index,mach_vm_a
   }
   if(bready)if(auto bc=OSSerializer::forTarget(nullptr,display13FlipComplSerialize)) {
    IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipCompl",bc);bc->release();
+  }
+  const char *psym="__ZN31AppleIntelFramebufferController18PollForFrameChangeEP21AppleIntelFramebufferijj";
+  const uint8_t pentry[14]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
+  const auto pfn=patcher.solveSymbol<mach_vm_address_t>(index,psym,address,size);patcher.clearError();
+  if(pfn==address+0x4C866 && !memcmp(reinterpret_cast<void *>(pfn),pentry,sizeof(pentry)) && !orgDisplay13PollFrame) {
+   KernelPatcher::RouteRequest proute {psym,wrapDisplay13PollFrame,orgDisplay13PollFrame};
+   if(patcher.routeMultiple(index,&proute,1,address,size) && orgDisplay13PollFrame)WEXPSR::pollStat[0]=1;
+   patcher.clearError();
   }
  }
  if(ready && orgDisplay13FlipTrace)if(auto sf=OSSerializer::forTarget(nullptr,display13FlipSurfSerialize)) {

@@ -299,6 +299,8 @@ private:
     static uint32_t wrapDisplay13FlipTrace(IOService *,void *,uint64_t,void *);
     mach_vm_address_t orgDisplay13FlipVBlank {};
     static uint64_t wrapDisplay13FlipVBlank(void *,void *,uint32_t);
+    mach_vm_address_t orgDisplay13PollFrame {};
+    static void wrapDisplay13PollFrame(void *,void *,int,uint32_t,uint32_t);
     mach_vm_address_t orgDisplay13FlipVBL {};
     static uint64_t wrapDisplay13FlipVBL(void *,uint32_t);
     // Called from wrapDisplay13SetPowerState (0.8.0 owns the setFramebufferPowerState route).
