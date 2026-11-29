@@ -6074,6 +6074,8 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
         processDSINativeTransactions(patcher,index,address,size)));
     if(!adlnOutputWiring.dsi)
         IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPBlankReady",displayPowerHooks && processDisplay13EDPBlank(patcher,index,address,size));
+    if(!adlnOutputWiring.dsi)
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXPSRPollReady",processDisplay13PSRPoll(patcher,index,address,size));
     if(!adlnOutputWiring.dsi && checkKernelArgument("-wex-flip-trace"))
         IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipTraceReady",processDisplay13FlipTrace(patcher,index,address,size));
     dsiBootProbeReady=processDisplay13DSIBoot(patcher,index,address,size);
@@ -10684,6 +10686,29 @@ void XE::wrapDisplay13PollFrame(void *controller,void *fb,int count,uint32_t sta
  }
  FunctionCast(wrapDisplay13PollFrame,callbackXE->orgDisplay13PollFrame)(controller,fb,count,startFrame,delayUs);
 }
+// PollForFrameChange under PSR (wrapDisplay13PollFrame), installed with the framebuffer hooks, independent of the
+// flip trace. It only changes behaviour while PSR1 is on (debug.wexpsr.enable) and the eDP is not IDLE.
+bool XE::processDisplay13PSRPoll(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(!display13FramebufferRequested || size<0x4C880)return false;
+ const char *psym="__ZN31AppleIntelFramebufferController18PollForFrameChangeEP21AppleIntelFramebufferijj";
+ const uint8_t pentry[14]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
+ const auto pfn=patcher.solveSymbol<mach_vm_address_t>(index,psym,address,size);patcher.clearError();
+ // pollstat route: 1 installed, 2 symbol not found, 3 other address (offset in pollstat off), 4 prologue differs,
+ // 5 already routed, 6 route failed (Lilu error in err).
+ WEXPSR::pollStat[6]=pfn?pfn-address:0;
+ if(!pfn)WEXPSR::pollStat[0]=2;
+ else if(pfn!=address+0x4C866)WEXPSR::pollStat[0]=3;
+ else if(memcmp(reinterpret_cast<void *>(pfn),pentry,sizeof(pentry)))WEXPSR::pollStat[0]=4;
+ else if(orgDisplay13PollFrame)WEXPSR::pollStat[0]=5;
+ else {
+  KernelPatcher::RouteRequest proute {psym,wrapDisplay13PollFrame,orgDisplay13PollFrame};
+  const bool ok=patcher.routeMultiple(index,&proute,1,address,size) && orgDisplay13PollFrame;
+  WEXPSR::pollStat[7]=(uint64_t)patcher.getError();
+  WEXPSR::pollStat[0]=ok?1:6;
+ }
+ patcher.clearError();
+ return WEXPSR::pollStat[0]==1;
+}
 bool XE::processDisplay13FlipTrace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  if(!display13FramebufferRequested || size<0x2B620)return false;
  const char *symbol="__ZN21AppleIntelFramebuffer22PerformFlipTransactionEP30IOAccelDisplayPipeTransaction2yP21FlipTransactionParams";
@@ -10722,23 +10747,6 @@ bool XE::processDisplay13FlipTrace(KernelPatcher &patcher,size_t index,mach_vm_a
   if(bready)if(auto bc=OSSerializer::forTarget(nullptr,display13FlipComplSerialize)) {
    IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipCompl",bc);bc->release();
   }
-  const char *psym="__ZN31AppleIntelFramebufferController18PollForFrameChangeEP21AppleIntelFramebufferijj";
-  const uint8_t pentry[14]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
-  const auto pfn=patcher.solveSymbol<mach_vm_address_t>(index,psym,address,size);patcher.clearError();
-  // pollstat route: 1 installed, 2 symbol not found, 3 other address (offset in pollstat off), 4 prologue differs,
-  // 5 already routed, 6 route failed (Lilu error in err).
-  WEXPSR::pollStat[6]=pfn?pfn-address:0;
-  if(!pfn)WEXPSR::pollStat[0]=2;
-  else if(pfn!=address+0x4C866)WEXPSR::pollStat[0]=3;
-  else if(memcmp(reinterpret_cast<void *>(pfn),pentry,sizeof(pentry)))WEXPSR::pollStat[0]=4;
-  else if(orgDisplay13PollFrame)WEXPSR::pollStat[0]=5;
-  else {
-   KernelPatcher::RouteRequest proute {psym,wrapDisplay13PollFrame,orgDisplay13PollFrame};
-   const bool ok=patcher.routeMultiple(index,&proute,1,address,size) && orgDisplay13PollFrame;
-   WEXPSR::pollStat[7]=(uint64_t)patcher.getError();
-   WEXPSR::pollStat[0]=ok?1:6;
-  }
-  patcher.clearError();
  }
  if(ready && orgDisplay13FlipTrace)if(auto sf=OSSerializer::forTarget(nullptr,display13FlipSurfSerialize)) {
   IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipSurf",sf);sf->release();

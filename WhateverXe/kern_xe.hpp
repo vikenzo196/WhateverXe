@@ -295,6 +295,7 @@ private:
     static void display13EDPAuxBLWork(thread_call_param_t,thread_call_param_t);
     // -wex-flip-trace: flip transaction diagnostics.
     bool processDisplay13FlipTrace(KernelPatcher &,size_t,mach_vm_address_t,size_t);
+    bool processDisplay13PSRPoll(KernelPatcher &,size_t,mach_vm_address_t,size_t);
     mach_vm_address_t orgDisplay13FlipTrace {};
     static uint32_t wrapDisplay13FlipTrace(IOService *,void *,uint64_t,void *);
     mach_vm_address_t orgDisplay13FlipVBlank {};
