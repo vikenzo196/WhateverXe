@@ -8100,7 +8100,7 @@ SYSCTL_PROC(_debug_wexpsr, OID_AUTO, enable, CTLTYPE_INT|CTLFLAG_RW, nullptr, 0,
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, status, CTLTYPE_STRING|CTLFLAG_RD, nullptr, 0, statusHandler, "A", "PSR registers");
 // PollForFrameChange under PSR (see XE::wrapDisplay13PollFrame): [0] route installed [1] calls [2] calls made
 // coarse [3] last count [4] last delay (us) [5] last PSR state.
-static uint64_t pollStat[6] {};
+static uint64_t pollStat[8] {};
 // The eDP is in (or entering/leaving) self refresh: EDP_PSR_STATUS state (bits 31:29) is not IDLE. Only while PSR was
 // switched on here. Plain register read, no lock: called from the framebuffer's flip path.
 static bool inSelfRefresh() {
@@ -8111,8 +8111,8 @@ static bool inSelfRefresh() {
 }
 static char pollText[160];
 static int pollHandler(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req) {
-    snprintf(pollText,sizeof(pollText),"route=%llu calls=%llu coarse=%llu last_count=%llu last_delay_us=%llu psr_state=%llu",
-        pollStat[0],pollStat[1],pollStat[2],pollStat[3],pollStat[4],pollStat[5]);
+    snprintf(pollText,sizeof(pollText),"route=%llu calls=%llu coarse=%llu last_count=%llu last_delay_us=%llu psr_state=%llu off=0x%llx err=%llu",
+        pollStat[0],pollStat[1],pollStat[2],pollStat[3],pollStat[4],pollStat[5],pollStat[6],pollStat[7]);
     return sysctl_handle_string(oidp,pollText,sizeof(pollText),req);
 }
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, pollstat, CTLTYPE_STRING|CTLFLAG_RD, nullptr, 0, pollHandler, "A", "PollForFrameChange under PSR");
@@ -10725,11 +10725,20 @@ bool XE::processDisplay13FlipTrace(KernelPatcher &patcher,size_t index,mach_vm_a
   const char *psym="__ZN31AppleIntelFramebufferController18PollForFrameChangeEP21AppleIntelFramebufferijj";
   const uint8_t pentry[14]={0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
   const auto pfn=patcher.solveSymbol<mach_vm_address_t>(index,psym,address,size);patcher.clearError();
-  if(pfn==address+0x4C866 && !memcmp(reinterpret_cast<void *>(pfn),pentry,sizeof(pentry)) && !orgDisplay13PollFrame) {
+  // pollstat route: 1 installed, 2 symbol not found, 3 other address (offset in pollstat off), 4 prologue differs,
+  // 5 already routed, 6 route failed (Lilu error in err).
+  WEXPSR::pollStat[6]=pfn?pfn-address:0;
+  if(!pfn)WEXPSR::pollStat[0]=2;
+  else if(pfn!=address+0x4C866)WEXPSR::pollStat[0]=3;
+  else if(memcmp(reinterpret_cast<void *>(pfn),pentry,sizeof(pentry)))WEXPSR::pollStat[0]=4;
+  else if(orgDisplay13PollFrame)WEXPSR::pollStat[0]=5;
+  else {
    KernelPatcher::RouteRequest proute {psym,wrapDisplay13PollFrame,orgDisplay13PollFrame};
-   if(patcher.routeMultiple(index,&proute,1,address,size) && orgDisplay13PollFrame)WEXPSR::pollStat[0]=1;
-   patcher.clearError();
+   const bool ok=patcher.routeMultiple(index,&proute,1,address,size) && orgDisplay13PollFrame;
+   WEXPSR::pollStat[7]=(uint64_t)patcher.getError();
+   WEXPSR::pollStat[0]=ok?1:6;
   }
+  patcher.clearError();
  }
  if(ready && orgDisplay13FlipTrace)if(auto sf=OSSerializer::forTarget(nullptr,display13FlipSurfSerialize)) {
   IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipSurf",sf);sf->release();
