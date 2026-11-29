@@ -45,29 +45,54 @@ static int gXpEet = 0, gXpCst = 0, gXpD3 = 0, gXpRoute = 0;   // status
 static mach_vm_address_t gXpOrgSetMult = 0, gXpCstPtr = 0;
 
 // ─── 1/2: XCPM HWP request ───────────────────────────────────────────────────────────────────────────────────────
+static int gXpPkg = 0;   // CPU requests taken off HWP package control (bit 42, set by XCPM for the Ice Lake model)
+// The request XE-PM wants from XCPM's request v on this CPU: max/desired rescaled to the core's highest performance
+// (hybrid P-cores), then the EPP/desired/min overrides.
+static uint64_t xpReq(uint64_t v) {
+	const uint32_t hi = (uint32_t)(xpRdmsr(0x771) & 0xff), max = (uint32_t)(v >> 8) & 0xff, des = (uint32_t)(v >> 16) & 0xff;
+	uint32_t mx = max, d = des, mn = (uint32_t)v & 0xff;
+	if (max && hi > max && hi < 0xff) {
+		d = des ? (des * hi + max / 2) / max : 0;
+		if (d > hi) d = hi;
+		mx = hi;
+	}
+	// desired 0 = autonomous HWP: the core picks its own frequency, steered by EPP.
+	if (gXpDes >= 0) d = (uint32_t)gXpDes > mx ? mx : (uint32_t)gXpDes;
+	if (gXpMin >= 0) mn = (uint32_t)gXpMin > mx ? mx : (uint32_t)gXpMin;
+	uint64_t nv = (v & ~0xFFFFFFULL) | mn | ((uint64_t)mx << 8) | ((uint64_t)d << 16);
+	if (gXpEpp >= 0) nv = (nv & ~0xFF000000ULL) | ((uint64_t)gXpEpp << 24);
+	return nv;
+}
+// Package control (bit 42): with the Ice Lake spoof XCPM puts its request in IA32_HWP_REQUEST_PKG (0x772) and sets
+// bit 42 in every CPU's request, so the per-CPU fields are ignored and the P-cores stay at XCPM's ratio max (~4.2 GHz
+// on a 13900H) with EPP 0x40. Take the package request as this CPU's own request, with bit 42 off.
+static uint64_t xpLocal(uint64_t v) {
+	if (!(v & (1ULL << 42))) return v;
+	return (v & ~((1ULL << 42) | 0xFFFFFFFFULL)) | (xpRdmsr(0x772) & 0xFFFFFFFFULL);
+}
 static uint64_t xpSetMult(uint64_t mult, uint64_t a1, uint64_t a2, uint64_t a3) {   // only edi is used by Apple
 	const uint64_t r = FunctionCast(xpSetMult, gXpOrgSetMult)(mult, a1, a2, a3);
 	// XCPM calls this before it enables HWP; the HWP MSRs #GP until IA32_PM_ENABLE bit 0 is set.
 	if (gXpHwp && (xpRdmsr(0x770) & 1)) {
 		const uint64_t v = xpRdmsr(0x774);
-		if (v & (1ULL << 42)) return r;   // package control: leave it alone
-		const uint32_t hi = (uint32_t)(xpRdmsr(0x771) & 0xff), max = (uint32_t)(v >> 8) & 0xff, des = (uint32_t)(v >> 16) & 0xff;
-		uint64_t nv = v;
-		uint32_t mx = max, d = des, mn = (uint32_t)v & 0xff;
-		if (max && hi > max && hi < 0xff) {
-			d = des ? (des * hi + max / 2) / max : 0;
-			if (d > hi) d = hi;
-			mx = hi;
+		const uint64_t nv = xpReq(xpLocal(v));
+		if (nv != v) {
+			xpWrmsr(0x774, nv);
+			if (v & (1ULL << 42)) __atomic_fetch_add(&gXpPkg, 1, __ATOMIC_RELAXED);
 		}
-		// desired 0 = autonomous HWP: the core picks its own frequency, steered by EPP.
-		if (gXpDes >= 0) d = (uint32_t)gXpDes > mx ? mx : (uint32_t)gXpDes;
-		if (gXpMin >= 0) mn = (uint32_t)gXpMin > mx ? mx : (uint32_t)gXpMin;
-		nv = (nv & ~0xFFFFFFULL) | mn | ((uint64_t)mx << 8) | ((uint64_t)d << 16);
-		if (gXpEpp >= 0) nv = (nv & ~0xFF000000ULL) | ((uint64_t)gXpEpp << 24);
-		if (nv != v) xpWrmsr(0x774, nv);
 		gXpLastReq = nv;
 	}
 	return r;
+}
+// Every CPU at the profile's apply time: XCPM may not call the routine above again once package control is on.
+static void xpPkgOne(void *) {
+	if (!(xpRdmsr(0x770) & 1)) return;
+	const uint64_t v = xpRdmsr(0x774);
+	if (!(v & (1ULL << 42))) return;
+	const uint64_t nv = xpReq(xpLocal(v));
+	xpWrmsr(0x774, nv);
+	gXpLastReq = nv;
+	__atomic_fetch_add(&gXpPkg, 1, __ATOMIC_RELAXED);
 }
 
 // ─── 3: energy-efficient turbo ───────────────────────────────────────────────────────────────────────────────────
@@ -155,6 +180,7 @@ static void xpApply(thread_call_param_t, thread_call_param_t) {
 	gXpD3 += xpD3();
 	if (!gXpEet) { mp_rendezvous_no_intrs(xpEetOne, nullptr); gXpEet = (int)((xpRdmsr(0x1FC) >> 19) & 1); }
 	if (gXpOrgSetMult) gXpHwp = 1;   // takes effect at XCPM's next request on each CPU
+	if (gXpHwp) mp_rendezvous_no_intrs(xpPkgOne, nullptr);
 	uint64_t st[] {1,(uint64_t)gXpHwp,(uint64_t)gXpRoute,(uint64_t)(int64_t)gXpEpp,(uint64_t)gXpEet,(uint64_t)gXpCst,(uint64_t)gXpD3};
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXPowerProfile",st,sizeof(st));
 	IOLog("WEX PM: profile on: HWP rescale %d (route %d), EPP %d, EE turbo off %d, C8/C10 %d, D3 %d\n",
@@ -171,6 +197,7 @@ SYSCTL_INT(_debug_xepm, OID_AUTO, eet_off, CTLFLAG_RD, &gXpEet, 0, "");
 SYSCTL_INT(_debug_xepm, OID_AUTO, cst, CTLFLAG_RD, &gXpCst, 0, "1 = C8/C10 on");
 SYSCTL_INT(_debug_xepm, OID_AUTO, d3, CTLFLAG_RD, &gXpD3, 0, "");
 SYSCTL_INT(_debug_xepm, OID_AUTO, route, CTLFLAG_RD, &gXpRoute, 0, "1 = HWP route installed");
+SYSCTL_INT(_debug_xepm, OID_AUTO, pkg, CTLFLAG_RD, &gXpPkg, 0, "CPU requests taken off HWP package control");
 
 // ─── 6: s2idle-style system sleep (experimental, off by default) ───────────────────────────────────────────────
 // This firmware has no working S3 (it is Modern Standby only, FACP LowPowerS0Idle): entering S3 resets the machine.
@@ -833,6 +860,7 @@ void xePmInstall(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_xepm_cst);
 	sysctl_register_oid(&sysctl__debug_xepm_d3);
 	sysctl_register_oid(&sysctl__debug_xepm_route);
+	sysctl_register_oid(&sysctl__debug_xepm_pkg);
 	{
 		gXpS0ixMode = checkKernelArgument("-wex-s0ixsleep");
 		const mach_vm_address_t fn = patcher.solveSymbol(KernelPatcher::KernelID, "_acpi_sleep_kernel");
