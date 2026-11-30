@@ -8100,6 +8100,40 @@ static int statusHandler(struct sysctl_oid *oidp,void *,int,struct sysctl_req *r
 SYSCTL_NODE(_debug, OID_AUTO, wexpsr, CTLFLAG_RW, 0, "WhateverXe eDP PSR1 experiment");
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, enable, CTLTYPE_INT|CTLFLAG_RW, nullptr, 0, enableHandler, "I", "seconds (-1 on, 0 off)");
 SYSCTL_PROC(_debug_wexpsr, OID_AUTO, status, CTLTYPE_STRING|CTLFLAG_RD, nullptr, 0, statusHandler, "A", "PSR registers");
+// Idle frames before PSR entry (EDP_PSR_CTL bits 3:0). 15 by default (125 ms at 120 Hz): with 6, typing drops the
+// panel out of self refresh after almost every key (each exit retrains the link and makes the next flip wait), with
+// 15 about 4.5x fewer exits while a still screen stays in PSR as before. wex-psr-idle=N (1-15) at boot,
+// debug.wexpsr.idle at run time (applied at once if PSR is on: enable bit off, wait for IDLE, new value with enable).
+static uint32_t idleFrames=0;
+static uint32_t idle() {
+    if(!idleFrames) {
+        uint32_t v=15,a=0;
+        if(PE_parse_boot_argn("wex-psr-idle",&a,sizeof(a)) && a>=1 && a<=15)v=a;
+        idleFrames=v;
+    }
+    return idleFrames;
+}
+static int idleHandler(struct sysctl_oid *oidp,void *,int,struct sysctl_req *req) {
+    int value=static_cast<int>(idle());
+    const int error=sysctl_handle_int(oidp,&value,0,req);
+    if(error || !req->newptr)return error;
+    if(value<1 || value>15)return EINVAL;
+    if(!lock || !map){idleFrames=static_cast<uint32_t>(value);return 0;}
+    int result=0;
+    IOLockLock(lock);
+    idleFrames=static_cast<uint32_t>(value);
+    const uint32_t ctl=rd(Ctl);
+    if((ctl&Enable) && (ctl&0xFU)!=idleFrames) {
+        wr(Ctl,ctl&~Enable);
+        unsigned waited=0;
+        while(((rd(Status)>>29)&7) && waited<50){IOSleep(1);++waited;}
+        if(waited>=50){wr(Ctl,ctl);result=ETIMEDOUT;}
+        else wr(Ctl,(ctl&~0xFU)|idleFrames);
+    }
+    IOLockUnlock(lock);
+    return result;
+}
+SYSCTL_PROC(_debug_wexpsr, OID_AUTO, idle, CTLTYPE_INT|CTLFLAG_RW, nullptr, 0, idleHandler, "I", "idle frames before PSR entry (1-15)");
 // PollForFrameChange under PSR (see XE::wrapDisplay13PollFrame): [0] route installed [1] calls [2] calls made
 // coarse [3] last count [4] last delay (us) [5] last PSR state.
 static uint64_t pollStat[8] {};
@@ -9513,6 +9547,7 @@ static void install(IOMemoryMap *m) {
     sysctl_register_oid(&sysctl__debug_wexpsr);
     sysctl_register_oid(&sysctl__debug_wexpsr_enable);
     sysctl_register_oid(&sysctl__debug_wexpsr_status);
+    sysctl_register_oid(&sysctl__debug_wexpsr_idle);
     sysctl_register_oid(&sysctl__debug_wexpsr_pollstat);
     sysctl_register_oid(&sysctl__debug_wexpsr_pm);
     sysctl_register_oid(&sysctl__debug_wexpsr_pmc);
@@ -9600,7 +9635,7 @@ int XE::edpPSRRequest(int seconds) {
                     r.stage=4;
                     wr(Debug,(1U<<28)|(1U<<27)|(1U<<26)|(1U<<25)); // mask MAX_SLEEP, LPSP, MEMUP, HPD (Linux eDP)
                     r.debugAfter=rd(Debug);
-                    const uint32_t value32=(ctl&KeepCtx)|Enable|(0x1fU<<20)|TP1TP3|CRC|(2U<<8)|(2U<<4)|6U;
+                    const uint32_t value32=(ctl&KeepCtx)|Enable|(0x1fU<<20)|TP1TP3|CRC|(2U<<8)|(2U<<4)|idle();
                     wr(Ctl,value32);
                     ++r.enables;r.stage=5;
                 }

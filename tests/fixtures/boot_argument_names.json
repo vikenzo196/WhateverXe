@@ -176,5 +176,6 @@
   "-wex-nopsrctl": [],
   "-wex-dc5sleep": [],
   "-wexpsrdebug": [],
-  "wex-edp-auxbl-min": []
+  "wex-edp-auxbl-min": [],
+  "wex-psr-idle": []
 }
