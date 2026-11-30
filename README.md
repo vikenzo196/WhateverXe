@@ -14,7 +14,8 @@
 > | `-wex-edp-auxbl` | VESA DPCD AUX brightness (11-bit), with `SSDT-PNLF` |
 > | `wex-edp-auxbl-min=N` | panel level for the lowest brightness (e.g. `96` of 2047 on this OLED); the range then runs from N to the maximum, so the bottom of the slider is not near black. Adjustable at run time with `sysctl debug.wexpsr.blmin` |
 > | `-wex-edp-blank` | blank the panel for display sleep |
-> | `-wex-pm` | XE-PM: HWP rescale on hybrid P-cores, EPP 0, C-state tuning, D3 for unused PCI functions |
+> | `wex-psr-idle=N` | idle frames before PSR1 entry, 1-15 (default 15, 125 ms at 120 Hz; 6 before). Adjustable at run time with `sysctl debug.wexpsr.idle` |
+> | `-wex-pm` | XE-PM: HWP rescale on hybrid P-cores, EPP 0, C-state tuning, D3 for unused PCI functions; also with an Ice Lake CPUID spoof, where XCPM uses HWP package control (`sysctl debug.xepm.pkg`) |
 > | `-wex-mtl-poshfix` | fix the TGL Metal driver's command-buffer leak (WindowServer memory growth) |
 > | `gfxrst=4` | skip the slow boot-image copy (about 10 s pause at the progress bar) |
 > | `-wex-s0ixsleep` | follow [S0ixSleep](https://github.com/vikenzo196/S0ixSleep)'s sleep: GT reset and display state through its wait hook |
@@ -50,7 +51,9 @@
 > - GPU-reset recovery work;
 > - on-demand diagnostics (`WEXGTPower`, `sysctl debug.wexflip.arm`);
 > - an experimental eDP PSR1 switch (`sysctl debug.wexpsr.enable`, off by default; switch it off before display or
->   system sleep).
+>   system sleep). While the panel is in self refresh, the framebuffer's frame-change poll waits in 1 ms steps instead of
+>   timer-blocking 25 µs delays (`sysctl debug.wexpsr.pollstat`). PSR waits 15 idle frames before entry, so typing
+>   drops the panel out of self refresh about 5 times less often than with 6.
 >
 > The kext embeds Intel's ADL-P DMC firmware from linux-firmware (`adlp_dmc.bin`), redistributed unmodified under
 > [LICENSE.i915](LICENSE.i915).
